@@ -150,6 +150,23 @@ $ make test-valgrind
 ==1606== All heap blocks were freed -- no leaks are possible
 ==1611== All heap blocks were freed -- no leaks are possible</code></pre>
 
+      <h3>A bug I hit: a thread stuck waiting on the throttle</h3>
+      <p>During development a run deadlocked. A thread waiting for a fetch slot on <code>throttle_cv</code> never woke up, so it hung forever and the program never exited. A condition-variable wait only ends when someone signals it, so this meant some path out of a fetch (or out of the cache) never woke the throttle waiters.</p>
+      <p>The final code makes sure every way a fetch slot can open up, or the cache can end, wakes those waiters:</p>
+      <ul>
+        <li><strong>Slot release happens in one place, before any branching.</strong> As soon as the fetcher takes the lock back after <code>backing_fetch()</code>, it decrements <code>active_fetches</code> and calls <code>pthread_cond_signal(&amp;throttle_cv)</code>, before it checks whether the fetch succeeded, failed, was rejected or hit a shutdown. No early-exit path can skip the wakeup.</li>
+        <li><strong>Shutdown wakes everyone.</strong> <code>cache_shutdown</code> broadcasts on <code>throttle_cv</code>, and the wait loop checks the shutdown flag as part of its condition, so a thread waiting for a slot exits instead of going back to sleep.</li>
+      </ul>
+<pre><code>/* Fetcher, right after re-acquiring the lock: */
+s-&gt;active_fetches--;
+pthread_cond_signal(&amp;s-&gt;throttle_cv);   /* every outcome path passes through here */
+unlink_inflight(s, rec);
+
+/* Throttle wait: shutdown is part of the condition */
+while (s-&gt;active_fetches &gt;= cache-&gt;max_fetches &amp;&amp; !s-&gt;shutdown)
+    pthread_cond_wait(&amp;s-&gt;throttle_cv, &amp;s-&gt;lock);</code></pre>
+      <p>The lesson I took from it: with condition variables, it's not enough for the wait to be correct. You have to trace every exit path of every thread that changes the condition, and check that each one signals. The <code>throttle</code> and <code>shutdown</code> traces now finish cleanly. In the shutdown run below, two threads waiting for a slot both wake and abort.</p>
+
       <h3>Evidence: a stampede, combined into one fetch</h3>
       <p>Four clients ask for key <code>A</code> at the same moment (<code>--barrier-start</code>). Client 3 becomes the fetcher. The other three wait on its record and are all served when the fetch finishes, so the backing store sees one request for <code>A</code> instead of four.</p>
 <pre><code>$ ./cachelab 1024 test_tr/stampede.trace 4 -f 2 -a first -e clock --barrier-start
